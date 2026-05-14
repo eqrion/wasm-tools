@@ -88,6 +88,9 @@ pub struct Module {
     /// Indices within `types that are struct types.
     struct_types: Vec<u32>,
 
+    /// Indices within `types` that are continuation types.
+    cont_types: Vec<u32>,
+
     /// Number of imported items into this module.
     num_imports: usize,
 
@@ -228,6 +231,7 @@ impl Module {
             array_types: Vec::new(),
             func_types: Vec::new(),
             struct_types: Vec::new(),
+            cont_types: Vec::new(),
             num_imports: 0,
             num_defined_tags: 0,
             num_defined_funcs: 0,
@@ -328,6 +332,9 @@ impl From<&CompositeType> for wasm_encoder::CompositeType {
                 wasm_encoder::FuncType::new(f.params.iter().cloned(), f.results.iter().cloned()),
             ),
             CompositeInnerType::Struct(s) => wasm_encoder::CompositeInnerType::Struct(s.clone()),
+            CompositeInnerType::Cont(idx) => {
+                wasm_encoder::CompositeInnerType::Cont(wasm_encoder::ContType(*idx))
+            }
         };
         wasm_encoder::CompositeType {
             shared: ty.shared,
@@ -343,6 +350,8 @@ pub(crate) enum CompositeInnerType {
     Array(ArrayType),
     Func(Rc<FuncType>),
     Struct(StructType),
+    /// A continuation type wrapping a function type index.
+    Cont(u32),
 }
 
 /// A function signature.
@@ -534,6 +543,7 @@ impl Module {
                         (NoFunc, Func) => true,
                         (None, I31 | Array | Struct) => true,
                         (NoExn, Exn) => true,
+                        (NoCont, Cont) => true,
                         _ => false,
                     }
             }
@@ -549,6 +559,7 @@ impl Module {
                     Struct => matches!(a_ty.inner, CT::Struct(_)),
                     Array => matches!(a_ty.inner, CT::Array(_)),
                     Func => matches!(a_ty.inner, CT::Func(_)),
+                    Cont => matches!(a_ty.inner, CT::Cont(_)),
                     _ => false,
                 }
             }
@@ -562,6 +573,7 @@ impl Module {
                 match ty {
                     None => matches!(b_ty.inner, CT::Array(_) | CT::Struct(_)),
                     NoFunc => matches!(b_ty.inner, CT::Func(_)),
+                    NoCont => matches!(b_ty.inner, CT::Cont(_)),
                     _ => false,
                 }
             }
@@ -613,6 +625,7 @@ impl Module {
             CompositeInnerType::Array(_) => &mut self.array_types,
             CompositeInnerType::Func(_) => &mut self.func_types,
             CompositeInnerType::Struct(_) => &mut self.struct_types,
+            CompositeInnerType::Cont(_) => &mut self.cont_types,
         };
         list.push(index);
 
@@ -724,10 +737,14 @@ impl Module {
         if !self.can_subtype.is_empty() && u.ratio(1, 32_u8)? {
             self.arbitrary_sub_type_of_super_type(u)
         } else {
+            let composite_type = self.arbitrary_composite_type(u)?;
+            // Cont types are always final in v1 — no subtype support yet.
+            let is_final = matches!(composite_type.inner, CompositeInnerType::Cont(_))
+                || u.arbitrary()?;
             Ok(SubType {
-                is_final: u.arbitrary()?,
+                is_final,
                 supertype: None,
-                composite_type: self.arbitrary_composite_type(u)?,
+                composite_type,
                 depth: 1,
             })
         }
@@ -750,6 +767,9 @@ impl Module {
                     m.arbitrary_matching_struct_type(u, s)
                 })?;
             }
+            // Cont types are always final, so they're never added to
+            // `can_subtype` and this arm is unreachable.
+            CompositeInnerType::Cont(_) => unreachable!(),
         }
         Ok(SubType {
             is_final: u.arbitrary()?,
@@ -877,7 +897,11 @@ impl Module {
                     Extern => {
                         add_abstract(&mut choices, &[NoExtern]);
                     }
-                    Exn | NoExn | None | NoExtern | NoFunc | Cont | NoCont => {}
+                    Cont => {
+                        add_abstract(&mut choices, &[NoCont]);
+                        add_concrete(&mut choices, &self.cont_types);
+                    }
+                    Exn | NoExn | None | NoExtern | NoFunc | NoCont => {}
                 }
             }
             HT::Concrete(idx) => {
@@ -902,6 +926,10 @@ impl Module {
                     Some((shared, CT::Func(_))) => choices.push(HT::Abstract {
                         shared,
                         ty: AbstractHeapType::NoFunc,
+                    }),
+                    Some((shared, CT::Cont(_))) => choices.push(HT::Abstract {
+                        shared,
+                        ty: AbstractHeapType::NoCont,
                     }),
                     None => {
                         // The referenced type might be part of this same rec
@@ -1039,6 +1067,9 @@ impl Module {
                         CT::Struct(_) => {
                             choices.extend([ht(Any), ht(Eq), ht(Struct)]);
                         }
+                        CT::Cont(_) => {
+                            choices.push(ht(Cont));
+                        }
                     }
                 } else {
                     // Same as in `arbitrary_matching_heap_type`: this was a
@@ -1075,7 +1106,12 @@ impl Module {
             });
         }
 
-        match u.int_in_range(0..=2)? {
+        let max_choice = if self.config.stack_switching_enabled && !self.func_types.is_empty() {
+            3
+        } else {
+            2
+        };
+        match u.int_in_range(0..=max_choice)? {
             0 => Ok(CompositeType {
                 shared,
                 inner: CT::Array(ArrayType(
@@ -1096,6 +1132,18 @@ impl Module {
                 descriptor: None, // TODO generate descriptor info when custom_descriptors_enabled
                 describes: None,
             }),
+            3 => {
+                // Cont types are always final and non-shared in v1. The
+                // underlying func type is chosen from already-defined func
+                // types to avoid forward-reference complications.
+                let func_idx = *u.choose(&self.func_types)?;
+                Ok(CompositeType {
+                    shared: false,
+                    inner: CT::Cont(func_idx),
+                    descriptor: None,
+                    describes: None,
+                })
+            }
             _ => unreachable!(),
         }
     }
@@ -1172,6 +1220,9 @@ impl Module {
                     .iter()
                     .copied(),
             );
+        }
+        if self.config.stack_switching_enabled {
+            choices.extend([Cont, NoCont].iter().copied());
         }
 
         Ok(HeapType::Abstract {
@@ -1825,6 +1876,14 @@ impl Module {
         }
     }
 
+    /// Returns the underlying func type for a cont type at `cont_idx`.
+    pub(crate) fn cont_func_type(&self, cont_idx: u32) -> &Rc<FuncType> {
+        match &self.ty(cont_idx).composite_type.inner {
+            CompositeInnerType::Cont(func_idx) => self.func_type(*func_idx),
+            _ => panic!("types[{cont_idx}] is not a cont type"),
+        }
+    }
+
     fn tags(&self) -> impl Iterator<Item = (u32, &TagType)> + '_ {
         self.tags
             .iter()
@@ -1848,6 +1907,13 @@ impl Module {
             .iter()
             .copied()
             .filter(move |i| self.func_type(*i).results.is_empty())
+    }
+
+    /// All func types usable as tags when stack-switching is enabled. Unlike
+    /// `tag_func_types`, this includes func types with non-empty results (used
+    /// for suspend/switch-style tags).
+    fn tag_func_types_any(&self) -> impl Iterator<Item = u32> + '_ {
+        self.func_types.iter().copied()
     }
 
     fn arbitrary_valtype(&self, u: &mut Unstructured) -> Result<ValType> {
@@ -1903,7 +1969,11 @@ impl Module {
     }
 
     fn arbitrary_tag_type(&self, u: &mut Unstructured) -> Result<TagType> {
-        let candidate_func_types: Vec<_> = self.tag_func_types().collect();
+        let candidate_func_types: Vec<_> = if self.config.stack_switching_enabled {
+            self.tag_func_types_any().collect()
+        } else {
+            self.tag_func_types().collect()
+        };
         arbitrary_tag_type(u, &candidate_func_types, |ty_idx| {
             self.func_type(ty_idx).clone()
         })
@@ -3083,6 +3153,13 @@ pub(crate) fn configured_valtypes(config: &Config) -> Vec<ValType> {
                     .iter()
                     .map(|&ty| ValType::Ref(RefType::new_abstract(ty, nullable, false))),
             );
+            if config.stack_switching_enabled {
+                valtypes.extend(
+                    [Cont, NoCont]
+                        .iter()
+                        .map(|&ty| ValType::Ref(RefType::new_abstract(ty, nullable, false))),
+                );
+            }
             if config.shared_everything_threads_enabled {
                 valtypes.extend(
                     abs_ref_types
@@ -3513,8 +3590,8 @@ impl TryFrom<wasmparser::CompositeType> for CompositeType {
             wasmparser::CompositeInnerType::Struct(struct_type) => {
                 CompositeInnerType::Struct(struct_type.try_into().map_err(|_| ())?)
             }
-            wasmparser::CompositeInnerType::Cont(_) => {
-                panic!("continuation type is not supported by wasm-smith currently.")
+            wasmparser::CompositeInnerType::Cont(cont) => {
+                CompositeInnerType::Cont(cont.0.as_module_index().ok_or(())?)
             }
         };
 

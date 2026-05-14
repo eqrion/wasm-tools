@@ -737,6 +737,13 @@ define_config! {
         ///
         /// Defaults to `true`.
         pub extended_const_enabled: bool = true,
+
+        /// Determines whether the [stack-switching proposal] is enabled.
+        ///
+        /// [stack-switching proposal]: https://github.com/WebAssembly/stack-switching
+        ///
+        /// Defaults to `false`.
+        pub stack_switching_enabled: bool = false,
     }
 }
 
@@ -883,6 +890,7 @@ impl<'a> Arbitrary<'a> for Config {
             wide_arithmetic_enabled: false,
             shared_everything_threads_enabled: false,
             custom_descriptors_enabled: false,
+            stack_switching_enabled: u.arbitrary()?,
         };
         config.sanitize();
         Ok(config)
@@ -909,6 +917,16 @@ impl Config {
             self.max_tables = self.max_tables.min(1);
             self.gc_enabled = false;
             self.shared_everything_threads_enabled = false;
+        }
+
+        // stack-switching requires GC (for cont types) and exceptions (for tags).
+        // If gc is disabled, also disable stack-switching.
+        if self.stack_switching_enabled {
+            if !self.gc_enabled {
+                self.stack_switching_enabled = false;
+            } else {
+                self.exceptions_enabled = true;
+            }
         }
 
         // shared-everything-threads depends on GC, so if gc is disabled then
@@ -983,6 +1001,10 @@ impl Config {
         features.set(
             WasmFeatures::CUSTOM_DESCRIPTORS,
             self.custom_descriptors_enabled,
+        );
+        features.set(
+            WasmFeatures::STACK_SWITCHING,
+            self.stack_switching_enabled,
         );
 
         features

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use wasm_encoder::{
     AbstractHeapType, ArrayType, BlockType, Catch, ConstExpr, ExportKind, FieldType, GlobalType,
-    HeapType, MemArg, RefType, StorageType, StructType,
+    Handle, HeapType, MemArg, RefType, StorageType, StructType,
 };
 mod no_traps;
 
@@ -112,6 +112,14 @@ instructions! {
     (Some(return_call_indirect_valid), return_call_indirect, Control),
     (Some(throw_valid), throw, Control, 850),
     (Some(throw_ref_valid), throw_ref, Control, 850),
+    // Stack-switching instructions.
+    (Some(cont_new_valid), cont_new, Control),
+    (Some(cont_bind_valid), cont_bind, Control),
+    (Some(suspend_valid), suspend, Control),
+    (Some(resume_valid), resume, Control),
+    (Some(resume_throw_valid), resume_throw, Control),
+    (Some(resume_throw_ref_valid), resume_throw_ref, Control),
+    (Some(switch_valid), switch, Control),
     (Some(br_on_null_valid), br_on_null, Control),
     (Some(br_on_non_null_valid), br_on_non_null, Control),
     (Some(br_on_cast_valid), br_on_cast, Control),
@@ -689,8 +697,13 @@ pub(crate) struct CodeBuilderAllocations {
     functions: BTreeMap<Rc<FuncType>, Vec<u32>>,
 
     // Like functions above this is a map from tag types to the list of tags
-    // have that tag type.
+    // have that tag type. Only includes tags with empty results, for use with
+    // `throw` and `try_table`.
     tags: BTreeMap<Vec<ValType>, Vec<u32>>,
+
+    // Like `tags` but includes all tags regardless of result arity, keyed by
+    // params. Used by `suspend` and resume handler synthesis.
+    suspend_tags: BTreeMap<Vec<ValType>, Vec<u32>>,
 
     // Tables in this module which have a funcref element type.
     table32_with_funcref: Vec<u32>,
@@ -803,8 +816,17 @@ impl CodeBuilderAllocations {
         }
 
         let mut tags = BTreeMap::new();
+        let mut suspend_tags = BTreeMap::new();
         for (idx, tag_type) in module.tags() {
-            tags.entry(tag_type.func_type.params.to_vec())
+            // `tags` is for throw/try_table: only empty-result tags.
+            if tag_type.func_type.results.is_empty() {
+                tags.entry(tag_type.func_type.params.to_vec())
+                    .or_insert(Vec::new())
+                    .push(idx);
+            }
+            // `suspend_tags` is for suspend: all tags by params.
+            suspend_tags
+                .entry(tag_type.func_type.params.to_vec())
                 .or_insert(Vec::new())
                 .push(idx);
         }
@@ -943,6 +965,7 @@ impl CodeBuilderAllocations {
             options: Vec::with_capacity(NUM_OPTIONS),
             functions,
             tags,
+            suspend_tags,
             mutable_globals,
             table32_with_funcref,
             table64_with_funcref,
@@ -1267,7 +1290,9 @@ impl CodeBuilder<'_> {
             ValType::Ref(r) => match r.heap_type {
                 HeapType::Concrete(idx) => match &module.ty(idx).composite_type.inner {
                     CompositeInnerType::Func(_) => Some(r),
-                    CompositeInnerType::Struct(_) | CompositeInnerType::Array(_) => None,
+                    CompositeInnerType::Struct(_)
+                    | CompositeInnerType::Array(_)
+                    | CompositeInnerType::Cont(_) => None,
                 },
                 _ => None,
             },
@@ -2249,7 +2274,9 @@ fn return_call_ref_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
     };
     let func_ty = match &module.ty(idx).composite_type.inner {
         CompositeInnerType::Func(f) => f,
-        CompositeInnerType::Array(_) | CompositeInnerType::Struct(_) => return false,
+        CompositeInnerType::Array(_)
+        | CompositeInnerType::Struct(_)
+        | CompositeInnerType::Cont(_) => return false,
     };
 
     let ty = builder.allocs.operands.pop().unwrap();
@@ -2496,6 +2523,17 @@ fn br_on_non_null(
     Ok(())
 }
 
+fn is_cont_heap_type(module: &Module, ht: HeapType) -> bool {
+    use AbstractHeapType::*;
+    match ht {
+        HeapType::Abstract { ty: Cont | NoCont, .. } => true,
+        HeapType::Concrete(idx) => {
+            matches!(module.ty(idx).composite_type.inner, CompositeInnerType::Cont(_))
+        }
+        _ => false,
+    }
+}
+
 fn is_valid_br_on_cast_control(
     module: &Module,
     builder: &CodeBuilder,
@@ -2507,7 +2545,15 @@ fn is_valid_br_on_cast_control(
         Some(ValType::Ref(r)) => *r,
         _ => return false,
     };
+    // Continuation types cannot be cast to.
+    if is_cont_heap_type(module, to_ref_ty.heap_type) {
+        return false;
+    }
     if let Some(from_ty) = from_ref_ty {
+        // Continuation types cannot be cast from.
+        if is_cont_heap_type(module, from_ty.heap_type) {
+            return false;
+        }
         if !module.ref_type_is_sub_type(to_ref_ty, from_ty) {
             return false;
         }
@@ -2613,10 +2659,17 @@ fn is_valid_br_on_cast_fail_control(
     control: &Control,
     from_ref_type: Option<RefType>,
 ) -> bool {
+    // Continuation types cannot participate in casts.
+    if let Some(from_ty) = from_ref_type {
+        if is_cont_heap_type(module, from_ty.heap_type) {
+            return false;
+        }
+    }
     control
         .label_types()
         .last()
         .map_or(false, |label_ty| match (label_ty, from_ref_type) {
+            (ValType::Ref(label_ty), _) if is_cont_heap_type(module, label_ty.heap_type) => false,
             (ValType::Ref(label_ty), Some(from_ty)) => {
                 module.ref_type_is_sub_type(from_ty, *label_ty)
             }
@@ -5566,7 +5619,14 @@ fn ref_eq(
 
 #[inline]
 fn ref_test_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
-    module.config.gc_enabled && builder.ref_type_on_stack().is_some()
+    if !module.config.gc_enabled {
+        return false;
+    }
+    match builder.ref_type_on_stack() {
+        Some(Some(r)) => !is_cont_heap_type(module, r.heap_type),
+        Some(None) => true, // polymorphic stack
+        None => false,
+    }
 }
 
 fn ref_test(
@@ -5592,9 +5652,14 @@ fn ref_test(
 
 #[inline]
 fn ref_cast_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
-    !module.config.disallow_traps
-        && module.config.gc_enabled
-        && builder.ref_type_on_stack().is_some()
+    if module.config.disallow_traps || !module.config.gc_enabled {
+        return false;
+    }
+    match builder.ref_type_on_stack() {
+        Some(Some(r)) => !is_cont_heap_type(module, r.heap_type),
+        Some(None) => true, // polymorphic stack
+        None => false,
+    }
 }
 
 fn ref_cast(
@@ -7656,5 +7721,384 @@ fn atomic_fence(
     instructions: &mut Vec<Instruction>,
 ) -> Result<()> {
     instructions.push(Instruction::AtomicFence);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stack-switching instructions
+// ---------------------------------------------------------------------------
+
+/// Find a cont type index whose underlying func type is at the top of the
+/// operand stack (as a concrete funcref). Returns the cont type index.
+fn cont_type_for_funcref_on_stack(module: &Module, builder: &CodeBuilder) -> Option<u32> {
+    let (_, func_idx) = builder.concrete_ref_type_on_stack_at(0)?;
+    // Ensure the top is actually a func type (not a cont or other type).
+    if !matches!(
+        &module.ty(func_idx).composite_type.inner,
+        CompositeInnerType::Func(_)
+    ) {
+        return None;
+    }
+    // Find a cont type whose inner index equals func_idx.
+    module.cont_types.iter().copied().find(|&ct| {
+        matches!(
+            &module.ty(ct).composite_type.inner,
+            CompositeInnerType::Cont(fi) if *fi == func_idx
+        )
+    })
+}
+
+/// Find a cont type index whose concrete cont-ref is at stack position `at`.
+fn cont_type_at(module: &Module, builder: &CodeBuilder, at: usize) -> Option<u32> {
+    let (_, idx) = builder.concrete_ref_type_on_stack_at(at)?;
+    if module.cont_types.contains(&idx) {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Check that `func_ty.params` are on the stack starting at position `base`
+/// (from the top), with the first param at `base + params.len() - 1`.
+fn params_on_stack(module: &Module, builder: &CodeBuilder, params: &[ValType], base: usize) -> bool {
+    params.iter().enumerate().all(|(i, ty)| {
+        builder.type_on_stack_at(module, base + params.len() - 1 - i, *ty)
+    })
+}
+
+/// Synthesize resume handler entries for `resume`/`resume_throw`/`resume_throw_ref`.
+/// Scans active control labels and adds `OnLabel` entries for eligible ones.
+fn arbitrary_resume_table(
+    u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+) -> Result<Vec<Handle>> {
+    let mut candidates: Vec<Box<dyn Fn(&mut Unstructured) -> Handle>> = Vec::new();
+
+    for (i, ctrl) in builder.allocs.controls.iter().rev().enumerate() {
+        let label = i as u32;
+        let label_types = ctrl.label_types();
+        if label_types.is_empty() {
+            continue;
+        }
+        // Look for a cont ref as the last element of the label's types.
+        if let Some(&ValType::Ref(rt)) = label_types.last() {
+            if let HeapType::Concrete(ct2_idx) = rt.heap_type {
+                if module.cont_types.contains(&ct2_idx) {
+                    let tag_params = label_types[..label_types.len() - 1].to_vec();
+                    // Find tags whose params match the label's non-cont prefix.
+                    if let Some(tag_indices) = builder.allocs.suspend_tags.get(&tag_params) {
+                        let tag_indices = tag_indices.clone();
+                        candidates.push(Box::new(move |u| Handle::OnLabel {
+                            tag: *u.choose(&tag_indices).unwrap(),
+                            label,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut handles = Vec::new();
+    if !candidates.is_empty() {
+        for _ in 0..u.int_in_range(0..=3usize)? {
+            handles.push(u.choose(&candidates)?(u));
+        }
+    }
+    Ok(handles)
+}
+
+#[inline]
+fn cont_new_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    if !module.config.stack_switching_enabled || module.cont_types.is_empty() {
+        return false;
+    }
+    cont_type_for_funcref_on_stack(module, builder).is_some()
+}
+
+fn cont_new(
+    u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    // Collect all cont types whose underlying func type is on the stack.
+    let eligible: Vec<u32> = module
+        .cont_types
+        .iter()
+        .copied()
+        .filter(|&ct| {
+            let CompositeInnerType::Cont(fi) = module.ty(ct).composite_type.inner else {
+                return false;
+            };
+            matches!(
+                &module.ty(fi).composite_type.inner,
+                CompositeInnerType::Func(_)
+            ) && builder.type_on_stack_at(
+                module,
+                0,
+                ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(fi),
+                }),
+            )
+        })
+        .collect();
+    let ct_idx = *u.choose(&eligible)?;
+    // Pop the funcref.
+    builder.pop_operand();
+    // Push (ref $ct) — non-null.
+    builder.push_operand(Some(ValType::Ref(RefType {
+        nullable: false,
+        heap_type: HeapType::Concrete(ct_idx),
+    })));
+    instructions.push(Instruction::ContNew(ct_idx));
+    Ok(())
+}
+
+#[inline]
+fn cont_bind_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    if !module.config.stack_switching_enabled {
+        return false;
+    }
+    // Simple case: a cont ref is on top of the stack.
+    cont_type_at(module, builder, 0).is_some()
+}
+
+fn cont_bind(
+    _u: &mut Unstructured,
+    _module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    // Degenerate bind: $src = $dst, no prefix args. Pops (ref null $ct),
+    // pushes (ref $ct) (non-null).
+    let (_, ct_idx) = builder.pop_concrete_ref_type();
+    builder.push_operand(Some(ValType::Ref(RefType {
+        nullable: false,
+        heap_type: HeapType::Concrete(ct_idx),
+    })));
+    instructions.push(Instruction::ContBind {
+        argument_index: ct_idx,
+        result_index: ct_idx,
+    });
+    Ok(())
+}
+
+#[inline]
+fn suspend_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    module.config.stack_switching_enabled
+        && builder
+            .allocs
+            .suspend_tags
+            .keys()
+            .any(|params| builder.types_on_stack(module, params))
+}
+
+fn suspend(
+    u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    let candidates: Vec<u32> = builder
+        .allocs
+        .suspend_tags
+        .iter()
+        .filter(|(params, _)| builder.types_on_stack(module, params))
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
+    let tag_idx = *u.choose(&candidates)?;
+    let tag_type = module.tags[tag_idx as usize].clone();
+    builder.pop_operands(module, &tag_type.func_type.params);
+    builder.push_operands(&tag_type.func_type.results);
+    instructions.push(Instruction::Suspend(tag_idx));
+    Ok(())
+}
+
+#[inline]
+fn resume_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    if !module.config.stack_switching_enabled {
+        return false;
+    }
+    let ct_idx = match cont_type_at(module, builder, 0) {
+        Some(i) => i,
+        None => return false,
+    };
+    let func_ty = module.cont_func_type(ct_idx);
+    // Params + cont ref must all be accessible.
+    if builder.operands().len() < 1 + func_ty.params.len() {
+        return false;
+    }
+    params_on_stack(module, builder, &func_ty.params, 1)
+}
+
+fn resume(
+    u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    let (_, ct_idx) = builder.pop_concrete_ref_type();
+    let func_ty = module.cont_func_type(ct_idx).clone();
+    builder.pop_operands(module, &func_ty.params);
+    let handles = arbitrary_resume_table(u, module, builder)?;
+    builder.push_operands(&func_ty.results);
+    instructions.push(Instruction::Resume {
+        cont_type_index: ct_idx,
+        resume_table: handles.into(),
+    });
+    Ok(())
+}
+
+#[inline]
+fn resume_throw_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    if !module.config.stack_switching_enabled {
+        return false;
+    }
+    if cont_type_at(module, builder, 0).is_none() {
+        return false;
+    }
+    // We need a tag with empty results (exception_tag) below the cont ref.
+    // Check if any such tag's params are on the stack below.
+    builder.allocs.tags.keys().any(|tag_params| {
+        params_on_stack(module, builder, tag_params, 1)
+    })
+}
+
+fn resume_throw(
+    u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    let (_, ct_idx) = builder.pop_concrete_ref_type();
+    let func_ty = module.cont_func_type(ct_idx).clone();
+
+    // Find eligible exception tags (empty results) whose params are on stack.
+    let candidates: Vec<u32> = builder
+        .allocs
+        .tags
+        .iter()
+        .filter(|(params, _)| builder.types_on_stack(module, params))
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
+    let tag_idx = *u.choose(&candidates)?;
+    let tag_type = module.tags[tag_idx as usize].clone();
+
+    builder.pop_operands(module, &tag_type.func_type.params);
+    let handles = arbitrary_resume_table(u, module, builder)?;
+    builder.push_operands(&func_ty.results);
+    instructions.push(Instruction::ResumeThrow {
+        cont_type_index: ct_idx,
+        tag_index: tag_idx,
+        resume_table: handles.into(),
+    });
+    Ok(())
+}
+
+#[inline]
+fn resume_throw_ref_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    module.config.stack_switching_enabled
+        && module.config.exceptions_enabled
+        && cont_type_at(module, builder, 0).is_some()
+        && builder.type_on_stack_at(module, 1, ValType::EXNREF)
+}
+
+fn resume_throw_ref(
+    u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    let (_, ct_idx) = builder.pop_concrete_ref_type();
+    let func_ty = module.cont_func_type(ct_idx).clone();
+    builder.pop_operands(module, &[ValType::EXNREF]);
+    let handles = arbitrary_resume_table(u, module, builder)?;
+    builder.push_operands(&func_ty.results);
+    instructions.push(Instruction::ResumeThrowRef {
+        cont_type_index: ct_idx,
+        resume_table: handles.into(),
+    });
+    Ok(())
+}
+
+/// For `switch $ct $tag`: find a (ct_idx, tag_idx) pair that is valid given
+/// the current stack. Returns `None` if no valid pair exists.
+fn find_switch_args<'m>(
+    module: &'m Module,
+    builder: &CodeBuilder,
+) -> Option<(u32, u32, &'m [ValType])> {
+    let ct_idx = cont_type_at(module, builder, 0)?;
+    let func_ty = module.cont_func_type(ct_idx);
+
+    // The last param of func_ty must be a concrete cont ref.
+    let last_param = func_ty.params.last()?;
+    let ct2_idx = match *last_param {
+        ValType::Ref(rt) => match rt.heap_type {
+            HeapType::Concrete(idx) => idx,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !module.cont_types.contains(&ct2_idx) {
+        return None;
+    }
+    let func_ty2 = module.cont_func_type(ct2_idx);
+    let extra_params = &func_ty.params[..func_ty.params.len() - 1];
+
+    // Verify extra_params are on the stack below the cont ref.
+    if !params_on_stack(module, builder, extra_params, 1) {
+        return None;
+    }
+
+    // Find a zero-param tag whose results exactly match func_ty.results and
+    // func_ty2.results (simplified: exact equality).
+    for (tag_idx, tag_type) in module.tags() {
+        if !tag_type.func_type.params.is_empty() {
+            continue;
+        }
+        let tag_results = &tag_type.func_type.results;
+        if tag_results == &func_ty.results && tag_results == &func_ty2.results {
+            return Some((ct_idx, tag_idx, extra_params));
+        }
+    }
+    None
+}
+
+#[inline]
+fn switch_valid(module: &Module, builder: &mut CodeBuilder) -> bool {
+    module.config.stack_switching_enabled && find_switch_args(module, builder).is_some()
+}
+
+fn switch(
+    _u: &mut Unstructured,
+    module: &Module,
+    builder: &mut CodeBuilder,
+    instructions: &mut Vec<Instruction>,
+) -> Result<()> {
+    let (ct_idx, tag_idx, extra_params) = find_switch_args(module, builder).unwrap();
+    let extra_params = extra_params.to_vec();
+    let func_ty = module.cont_func_type(ct_idx).clone();
+
+    // The last param of func_ty is a cont ref to $ct2.
+    let ct2_idx = match func_ty.params.last().unwrap() {
+        ValType::Ref(rt) => match rt.heap_type {
+            HeapType::Concrete(idx) => idx,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    let func_ty2 = module.cont_func_type(ct2_idx).clone();
+
+    // Pop: (ref null $ct), then extra_params.
+    builder.pop_operand(); // the cont ref
+    builder.pop_operands(module, &extra_params);
+    // Push: $ct2.func_type.params (what the switched-to continuation expects).
+    builder.push_operands(&func_ty2.params);
+    instructions.push(Instruction::Switch {
+        cont_type_index: ct_idx,
+        tag_index: tag_idx,
+    });
     Ok(())
 }
